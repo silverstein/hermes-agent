@@ -19,15 +19,57 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 # Default minimum codex version we test against. The PR sets this from the
 # `codex --version` parsed at install time; bumping is a one-line change here.
 MIN_CODEX_VERSION = (0, 125, 0)
+
+
+_MACOS_LAUNCHD_PATH_EXTRAS = (
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+    str(Path.home() / ".local" / "bin"),
+    str(Path.home() / ".cargo" / "bin"),
+)
+
+
+def _with_common_cli_paths(env: dict[str, str]) -> dict[str, str]:
+    """Return env with Homebrew/local CLI locations available.
+
+    macOS launchd services often start with only /usr/bin:/bin:/usr/sbin:/sbin,
+    while developer CLIs such as `codex` live under Homebrew or ~/.local/bin.
+    Augmenting PATH here keeps the app-server runtime working from gateways and
+    cron without requiring every launchd plist to duplicate shell startup PATH.
+    """
+
+    current = env.get("PATH") or os.defpath
+    parts = [p for p in current.split(os.pathsep) if p]
+    seen = set(parts)
+    for extra in _MACOS_LAUNCHD_PATH_EXTRAS:
+        if extra and extra not in seen and os.path.isdir(extra):
+            parts.append(extra)
+            seen.add(extra)
+    env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
+def _resolve_codex_bin(codex_bin: str, env: dict[str, str]) -> str:
+    """Resolve `codex` robustly for stripped service environments."""
+
+    expanded = os.path.expanduser(codex_bin)
+    if os.path.isabs(expanded):
+        return expanded
+    found = shutil.which(expanded, path=env.get("PATH"))
+    return found or expanded
 
 
 @dataclass
@@ -74,10 +116,12 @@ class CodexAppServerClient:
         env: Optional[dict[str, str]] = None,
     ) -> None:
         self._codex_bin = codex_bin
-        cmd = [codex_bin, "app-server"] + list(extra_args or [])
         spawn_env = os.environ.copy()
         if env:
             spawn_env.update(env)
+        spawn_env = _with_common_cli_paths(spawn_env)
+        resolved_codex_bin = _resolve_codex_bin(codex_bin, spawn_env)
+        cmd = [resolved_codex_bin, "app-server"] + list(extra_args or [])
         if codex_home:
             spawn_env["CODEX_HOME"] = codex_home
         # Codex emits tracing to stderr; default WARN keeps it quiet for users.

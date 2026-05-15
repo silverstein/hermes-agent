@@ -15714,6 +15714,91 @@ class AIAgent:
         result = self.run_conversation(message, stream_callback=stream_callback)
         return result["final_response"]
 
+    def _profile_scoped_codex_home_for_app_server(self) -> Optional[str]:
+        """Return a profile-scoped CODEX_HOME for codex app-server.
+
+        Codex's MCP server env comes from config.toml, and config.toml is
+        normally global under ~/.codex. Hermes can run several profiles at the
+        same time (default, lm, x1multiplier), so a single global
+        [mcp_servers.hermes-tools].env.HERMES_HOME value would race and point
+        one profile's Codex tool callbacks at another profile's skills/config.
+
+        We keep auth shared from ~/.codex, but materialize a tiny per-Hermes-
+        profile Codex home containing a generated config.toml with the active
+        HERMES_HOME baked into the hermes-tools MCP entry.
+        """
+        try:
+            import json as _json
+            import re as _re
+            from pathlib import Path as _Path
+
+            from hermes_constants import get_hermes_home
+
+            hermes_home = get_hermes_home().expanduser().resolve()
+            source_home = _Path.home() / ".codex"
+            source_config = source_home / "config.toml"
+            if not source_config.exists():
+                return None
+
+            codex_home = hermes_home / "codex-home"
+            codex_home.mkdir(parents=True, exist_ok=True)
+
+            # Share auth/model cache with the normal Codex install so profile-
+            # scoped homes don't require separate login flows.
+            for name in ("auth.json", "models_cache.json"):
+                src = source_home / name
+                dst = codex_home / name
+                if not src.exists():
+                    continue
+                try:
+                    if dst.is_symlink() and _Path(os.readlink(dst)) == src:
+                        continue
+                    if dst.exists() or dst.is_symlink():
+                        dst.unlink()
+                    dst.symlink_to(src)
+                except Exception:
+                    # Fall back to a copy if the filesystem refuses symlinks.
+                    import shutil as _shutil
+                    _shutil.copy2(src, dst)
+
+            text = source_config.read_text(encoding="utf-8")
+            hermes_home_toml = _json.dumps(str(hermes_home))
+
+            def _fix_block(match):
+                block = match.group(0)
+                env_match = _re.search(r'(?m)^env\s*=\s*\{([^}]*)\}', block)
+                if env_match:
+                    inner = env_match.group(1).strip()
+                    inner = _re.sub(
+                        r'\s*,?\s*HERMES_HOME\s*=\s*"[^"]*"\s*,?',
+                        ", ",
+                        inner,
+                    ).strip().strip(",").strip()
+                    if inner:
+                        inner = f'HERMES_HOME = {hermes_home_toml}, ' + inner
+                    else:
+                        inner = f'HERMES_HOME = {hermes_home_toml}'
+                    return block[: env_match.start()] + f'env = {{ {inner} }}' + block[env_match.end() :]
+                return block.rstrip() + f'\nenv = {{ HERMES_HOME = {hermes_home_toml}, HERMES_QUIET = "1", HERMES_REDACT_SECRETS = "true" }}\n'
+
+            new_text, count = _re.subn(
+                r'(?ms)^\[mcp_servers\.hermes-tools\].*?(?=^\[|\Z)',
+                _fix_block,
+                text,
+                count=1,
+            )
+            if count != 1:
+                # If the migration hasn't registered hermes-tools yet, use the
+                # global Codex home rather than producing a broken partial one.
+                return None
+            target_config = codex_home / "config.toml"
+            if not target_config.exists() or target_config.read_text(encoding="utf-8") != new_text:
+                target_config.write_text(new_text, encoding="utf-8")
+            return str(codex_home)
+        except Exception:
+            logger.exception("failed to prepare profile-scoped Codex home")
+            return None
+
     def _run_codex_app_server_turn(
         self,
         *,
@@ -15747,6 +15832,7 @@ class AIAgent:
                 approval_callback = None
             self._codex_session = CodexAppServerSession(
                 cwd=cwd,
+                codex_home=self._profile_scoped_codex_home_for_app_server(),
                 approval_callback=approval_callback,
             )
 

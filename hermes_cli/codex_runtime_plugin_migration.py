@@ -438,22 +438,21 @@ def _build_hermes_tools_mcp_entry() -> dict:
 
     The command runs the worktree's Python via the current sys.executable
     so a hermes installed under /opt/, /usr/local/, or a venv all work.
-    HERMES_HOME and PYTHONPATH are passed through so the spawned process
-    sees the same config + module layout the user is running."""
+    IMPORTANT: do not serialize HERMES_HOME into ~/.codex/config.toml. That
+    file is global across Hermes profiles, while the codex app-server process
+    already inherits the active profile's HERMES_HOME from hermes_cli.main.
+    Hardcoding it here would make every profile's Codex MCP callbacks read the
+    skill/config/session store of whichever profile last ran migration."""
     import sys
 
     env: dict[str, str] = {}
-    # HERMES_HOME passes through if set so the MCP subprocess sees the
-    # same config / auth / sessions DB as the parent CLI.
-    hermes_home = os.environ.get("HERMES_HOME")
-    if hermes_home:
-        env["HERMES_HOME"] = hermes_home
     # PYTHONPATH passes through so a worktree-launched hermes finds the
     # branch's modules instead of the installed package.
     pythonpath = os.environ.get("PYTHONPATH")
     if pythonpath:
         env["PYTHONPATH"] = pythonpath
-    # Quiet mode + redaction defaults so the MCP wire stays clean.
+    # Quiet mode + redaction defaults so the MCP wire stays clean. HERMES_HOME
+    # is intentionally inherited from the codex app-server parent process.
     env["HERMES_QUIET"] = "1"
     env["HERMES_REDACT_SECRETS"] = env.get("HERMES_REDACT_SECRETS", "true")
 
