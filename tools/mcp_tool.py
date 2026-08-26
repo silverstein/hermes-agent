@@ -2992,10 +2992,8 @@ class MCPServerTask:
             # os.kill probe below only runs when psutil is unavailable.
             import psutil
 
-            if not psutil.pid_exists(pid):
-                continue  # this one is dead
-            return True  # alive (signal permission irrelevant for liveness)
-            return False  # at least one child alive
+            if psutil.pid_exists(pid):
+                return False  # at least one tracked child is still alive
         return True
 
     async def _watch_stdio_children(self) -> None:
@@ -6134,12 +6132,12 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                         )
                     _call_coro = server.session.call_tool(tool_name, arguments=args)
                     _watch_children = getattr(server, "_watch_stdio_children", None)
-                    _watch_ok = (
-                        _watch_children is not None
-                        and inspect.isawaitable(_watch_children())
-                        and asyncio.iscoroutine(_call_coro)
-                    )
-                    if not _watch_ok:
+                    _watch_awaitable = None
+                    if asyncio.iscoroutine(_call_coro) and callable(_watch_children):
+                        candidate = _watch_children()
+                        if inspect.isawaitable(candidate):
+                            _watch_awaitable = candidate
+                    if _watch_awaitable is None:
                         # Stubbed sessions (MagicMock in tests) return a
                         # non-awaitable, or there is no child-watcher to race
                         # against: plain await is exactly the pre-#81995
@@ -6155,7 +6153,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                         # the call immediately instead of riding out the full
                         # tool timeout.
                         rpc_task = asyncio.ensure_future(_call_coro)
-                        watch_task = asyncio.ensure_future(_watch_children())
+                        watch_task = asyncio.ensure_future(_watch_awaitable)
                         try:
                             done, _pending = await asyncio.wait(
                                 {rpc_task, watch_task},
